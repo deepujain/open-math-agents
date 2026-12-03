@@ -598,6 +598,73 @@ class ObjectionsKeepTheLightRule(GroupedCommits):
                             for b in gh.bodies), gh.bodies)
 
 
+class RecordedText(Base):
+    """#186960: a link at the end of a sentence was recorded with the sentence's ".", "," or ":" (most then answer 404),
+    and the recorded reason lost "<" and ">" ("n > 5" became "n 5", "fun n => e" became "fun n = e")."""
+
+    class NoProof(GitHub):
+        def __call__(s, path, method="GET", fields=None, paginate=False):
+            if "/contents/proofs" in path:
+                s.calls.append((method, path))
+                raise RuntimeError("404 Not Found")
+            return super().__call__(path, method, fields, paginate)
+
+    def setUp(self):
+        super().setUp()
+        for p in [mock.patch.object(rv.pv, "qualifies", return_value=(True, "contributor")),
+                  mock.patch.object(rv.proposal_check, "known_catalogue",
+                                    return_value=({f"p-{n}" for n in range(1, 100)}, None))]:
+            p.start()
+            self.addCleanup(p.stop)
+        Path(self.state).unlink(missing_ok=True)
+
+    def record(self, n, evidence, finding="The formal statement does not say what the problem says", api=GitHub):
+        r = report(n, created=NOW - dt.timedelta(hours=30), comments=3, finding=finding)
+        r["body"] = f"### Problem or step id\n\np-{n}\n\n### Finding\n\n{finding}\n\n### Evidence\n\n{evidence}\n"
+        gh = api([r], {n: ["alice", "bob"]})
+        with mock.patch.object(rv, "api", gh):
+            rv.main()
+        self.assertEqual(len(gh.commits), 1)
+        return gh
+
+    def test_links_leave_the_sentence_punctuation_out(self):
+        gh = self.record(11, "See https://oeis.org/A101312. Also https://mathoverflow.net/a/218376, and "
+                             "https://arxiv.org/abs/2204.07928: the same as (https://oeis.org/A101312).")
+        self.assertEqual(gh.files[rv.CR_PATH]["flagged"]["p-11"]["evidence"],
+                         ["https://oeis.org/A101312", "https://mathoverflow.net/a/218376",
+                          "https://arxiv.org/abs/2204.07928", f"https://github.com/{rv.REPO}/issues/11"])
+
+    def test_settled_elsewhere_source_leaves_the_punctuation_out(self):
+        gh = self.record(14, "Settled long ago: https://oeis.org/A117098, see its comments.",
+                         finding="The problem was already settled elsewhere", api=self.NoProof)
+        self.assertEqual(gh.files[rv.SE_PATH]["entries"]["p-14"]["source"], "https://oeis.org/A117098")
+
+    def test_reason_keeps_angle_brackets(self):
+        gh = self.record(12, "For n > 5 it fails: Tendsto (fun n => (Δ n : ℝ) ^ 2 / n) and max_{0<φ<π}.")
+        reason = gh.files[rv.CR_PATH]["flagged"]["p-12"]["reason"]
+        self.assertEqual(reason, "Community review (issue 12): For n > 5 it fails: "
+                                 "Tendsto (fun n => (Δ n : ℝ) ^ 2 / n) and max_{0<φ<π}.")
+
+    def test_other_callers_still_drop_angle_brackets(self):
+        """tools/physics_review_vote.py hashes clean(evidence) to notice an edited report: its output must not change,
+        or every open physics report with "<" or ">" would look edited and lose its confirmations."""
+        self.assertEqual(rv.clean("n > 5 and <b>x</b>", 100), "n 5 and bx/b")
+
+
+class ReviewReportForm(unittest.TestCase):
+    """#186960: an unquoted ": " made option 5 of the form a YAML mapping, shown on reports as
+    {"The result is genuinely new" => "I checked it (confirmation)"}."""
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML is not installed")
+    def test_finding_options_are_plain_strings(self):
+        import yaml
+        form = yaml.safe_load((TOOLS.parent / ".github" / "ISSUE_TEMPLATE" / "review-report.yml").read_text(encoding="utf-8"))
+        options = next(b for b in form["body"] if b.get("id") == "kind")["attributes"]["options"]
+        self.assertTrue(all(isinstance(o, str) for o in options), options)
+        kinds = (rv.KIND_MISSTATED, rv.KIND_SETTLED, rv.KIND_STEP, rv.KIND_LOOPHOLE, rv.KIND_CONFIRM)
+        self.assertEqual([[k for k in kinds if k in o.lower()] for o in options], [[k] for k in kinds])
+
+
 class CommitRaces(GroupedCommits):
     """Codex round 1: a finding displaced by another report is not closed; the timed flush runs on every report; ref
     retries stay inside the write budget; a failed close is read again next pass."""

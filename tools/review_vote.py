@@ -135,10 +135,13 @@ def sections(body):
     return {k: "\n".join(v).strip() for k, v in out.items()}
 
 
-def clean(s, n):
+def clean(s, n, angles=False):
+    """angles=True keeps "<" and ">" (n > 5, fun n => e) for text the site shows as escaped React text. The default
+    drops them: tools/physics_review_vote.py hashes clean(evidence) to notice an edited report."""
     s = CTRL.sub("", s or "").replace("_No response_", "").strip()
     s = re.sub(r"```[\s\S]*?```", " [code] ", s)
-    s = re.sub(r"[<>]", "", s)  # plain text only, everywhere it is shown
+    if not angles:
+        s = re.sub(r"[<>]", "", s)  # plain text only, everywhere it is shown
     s = re.sub(r"\s+", " ", s)
     return s[:n].rstrip() + ("…" if len(s) > n else "")
 
@@ -470,8 +473,9 @@ def process(issue, ids, reviewed):
         return "retry" if any("lookup failed" in x for x in ignored) else None
 
     issue_url = f"https://github.com/{REPO}/issues/{num}"
-    links = list(dict.fromkeys(URL.findall(evidence)))[:6]
-    reason = (f"Community review (issue {num}): " + clean(evidence, 1200))
+    # "see https://oeis.org/A101312." links to A101312: a link that really ends in one of .,:; loses that character
+    links = list(dict.fromkeys(u.rstrip(".,:;") for u in URL.findall(evidence)))[:6]
+    reason = (f"Community review (issue {num}): " + clean(evidence, 1200, angles=True))
     entry = {"date": pv.NOW.date().isoformat(), "evidence": links + [issue_url], "reason": reason,
              "reporter": reporter, "confirmed_by": confirms, "issue": num}
     has_proof = check or exists_on_main(f"proofs/{pid}.lean")
