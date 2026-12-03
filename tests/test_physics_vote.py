@@ -28,7 +28,7 @@ GOOD = next(c["obj"] for c in fx["cases"] if c["name"] == "valid review proposal
 HEAD = "abc123"
 
 
-def world(obj, files=None, reviews=None, created="2020-01-01T00:00:00Z", labels=(), newcomers=()):
+def world(obj, files=None, reviews=None, created="2020-01-01T00:00:00Z", labels=(), newcomers=(), unreachable=()):
     content = base64.b64encode(json.dumps(obj).encode()).decode()
     files = files if files is not None else [{"filename": f"content/physics/problems/{obj.get('id')}.json", "status": "added", "changes": 12, "sha": "blob1"}]
     reviews = reviews if reviews is not None else [
@@ -45,6 +45,8 @@ def world(obj, files=None, reviews=None, created="2020-01-01T00:00:00Z", labels=
         if "/pulls/7/reviews" in path:
             return reviews
         if path.startswith("users/"):
+            if path[len("users/"):] in unreachable:
+                raise RuntimeError(f"GET {path}: gh: HTTP 502")
             return {"type": "User", "created_at": "2015-01-01T00:00:00Z"}
         if "/collaborators/" in path:
             return {"permission": "read"}
@@ -61,7 +63,8 @@ def world(obj, files=None, reviews=None, created="2020-01-01T00:00:00Z", labels=
 
 def run(api):
     pv.api = api
-    pv._qual.clear()
+    for cache in (pv._qual, pv._users, pv._perms):
+        cache.clear()
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         pv.process(7, "physics")
@@ -86,6 +89,16 @@ o = run(world(GOOD, reviews=[{"state": "APPROVED", "user": {"login": u}, "commit
               + [{"state": "CHANGES_REQUESTED", "user": {"login": "rev-d"}, "commit_id": HEAD}], newcomers=("rev-d",)))
 ok("changes requested by @rev-d" in o and "would merge" not in o,
    "an objector with one merged pull request still blocks (the stricter rule is only for approvals)")
+o = run(world(GOOD, reviews=[{"state": "APPROVED", "user": {"login": u}, "commit_id": HEAD} for u in ("rev-a", "rev-b", "rev-c")]
+              + [{"state": "CHANGES_REQUESTED", "user": {"login": "rev-d"}, "commit_id": HEAD}], unreachable=("rev-d",)))
+ok("would merge" not in o and "--- #7 comment ---" not in o and "reviewer lookup failed" in o,
+   "an objection whose reviewer lookup failed holds the proposal and leaves its tally as it was")
+o = run(world(GOOD, unreachable=("rev-a",)))
+ok("would merge" not in o and "--- #7 comment ---" not in o and "reviewer lookup failed" in o,
+   "an approval whose reviewer lookup failed holds the proposal too: no tally shows it as not counted")
+o = run(world(GOOD, reviews=[{"state": "APPROVED", "user": {"login": u}, "commit_id": HEAD} for u in ("rev-a", "rev-b", "rev-c")]
+              + [{"state": "APPROVED", "user": {"login": "rev-e"}, "commit_id": "older"}], unreachable=("rev-e",)))
+ok("would merge" in o, "a failed lookup for an approval of an earlier version, which cannot count, holds nothing")
 o = run(world(GOOD, reviews=[{"state": "APPROVED", "user": {"login": u}, "commit_id": HEAD} for u in ("rev-a", "rev-b", "rev-d")],
               newcomers=("rev-d",)))
 ok("2 of 3 approvals" in o and "@rev-d (pull requests merged here on 1 of the" in o,

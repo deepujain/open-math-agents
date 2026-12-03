@@ -21,6 +21,8 @@ An issue titled "Review: ..." made with the form is applied when
     enough, so the stricter rule for confirmations never lets a contested report through;
   - it has been open at least MIN_OPEN_HOURS, and has no "review-hold" label (maintainer veto).
 Reporter and confirmers are credited in the entry. The bot comments a tally on each issue and closes applied ones.
+When a voter's eligibility cannot be looked up (for example GitHub's search rate limit), the report is left as it was:
+its last tally stays, nothing is decided, and the next pass reads it again.
 
 Env: GH_TOKEN, REPO. Optional: DRY_RUN=1, CONFIRMS (2), MIN_ACCOUNT_DAYS (60), MIN_MERGED_DAYS (2),
 MIN_FIRST_MERGE_DAYS (3) (both read by tools/proposal_vote.py), MIN_OPEN_HOURS (24),
@@ -427,7 +429,7 @@ def process(issue, ids, reviewed):
             t = (line.strip().lower().split() or [""])[0].rstrip(".,:;")
             if t in ("/confirm", "/object"):
                 cmds[u["login"]] = t
-    confirms, objections, ignored = [], [], []
+    confirms, objections, ignored, unchecked = [], [], [], []
     for login, cmd in sorted(cmds.items()):
         if login.lower() == reporter.lower():
             continue
@@ -436,12 +438,19 @@ def process(issue, ids, reviewed):
             continue
         # an /object needs only the lighter rule: a stricter rule must not let a contested report through
         ok, why = pv.qualifies(login, strict=cmd == "/confirm")
-        if not ok:
+        if not ok and why.startswith("lookup failed"):
+            unchecked.append(f"@{login} {cmd} ({why})")
+        elif not ok:
             ignored.append(f"@{login} ({why})")
         elif cmd == "/confirm":
             confirms.append(login)
         else:
             objections.append(login)
+    if unchecked:
+        # a vote that could not be checked is neither "not counted" nor ignored (an unchecked /object must still
+        # block): the last tally stays as it is and nothing is decided until a pass can check every voter
+        print(f"#{num}: voter lookup failed, tally kept, read again next pass: {'; '.join(unchecked)[:300]}")
+        return "retry"
     # for the next pass's order (main): confirmations counted now, and whether an objection blocks
     issue["_votes"] = {"c": len(confirms), "b": int(bool(objections)), "n": issue.get("comments", 0)}
     hours = (pv.NOW - pv.ts(issue["created_at"])).total_seconds() / 3600
@@ -466,8 +475,7 @@ def process(issue, ids, reviewed):
     if blockers:
         comment(num, "\n".join(lines + ["Not recorded yet:\n" + "\n".join(f"- {b}" for b in blockers)]), allc)
         print(f"#{num}: waiting ({'; '.join(blockers)})")
-        # a failed account lookup is published as "not counted" but must not make the report look settled
-        return "retry" if any("lookup failed" in x for x in ignored) else None
+        return
 
     issue_url = f"https://github.com/{REPO}/issues/{num}"
     links = list(dict.fromkeys(URL.findall(evidence)))[:6]
@@ -681,6 +689,8 @@ def main():
             if MAX_SECONDS and time.monotonic() - start > MAX_SECONDS - reserve:
                 print(f"time budget of {MAX_SECONDS:.0f} s reached after {k} reports: the rest waits for the next pass")
                 break
+            if MAX_SECONDS:  # a voter search waits out a rate limit only inside the time this pass has left
+                pv.search_deadline = start + MAX_SECONDS - reserve
             try:
                 r = process(it, ids, reviewed)
             except WriteBudget:

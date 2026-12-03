@@ -123,18 +123,25 @@ def process(issue, ids):
             t = (line.strip().lower().split() or [""])[0].rstrip(".,:;")
             if t in ("/confirm", "/object"):
                 cmds[u["login"]] = t
-    confirms, objections, ignored = [], [], []
+    confirms, objections, ignored, unchecked = [], [], [], []
     for login, cmd in sorted(cmds.items()):
         if login.lower() == reporter.lower():
             continue
         # an /object needs only the lighter rule: a stricter rule must not let a contested report through
         good, why = pv.qualifies(login, strict=cmd == "/confirm")
-        if not good:
+        if not good and why.startswith("lookup failed"):
+            unchecked.append(f"@{login} {cmd} ({why})")
+        elif not good:
             ignored.append(f"@{login} ({why})")
         elif cmd == "/confirm":
             confirms.append(login)
         else:
             objections.append(login)
+    if unchecked:
+        # as in tools/review_vote.py: an unchecked vote (an /object among them must still block) leaves the tally as
+        # it is and decides nothing until a pass can check every voter
+        print(f"#{num}: voter lookup failed, tally kept, read again next pass: {'; '.join(unchecked)[:300]}")
+        return
     blockers = []
     if len(confirms) < rv.CONFIRMS:
         blockers.append(f"{len(confirms)} of {rv.CONFIRMS} confirmations")

@@ -55,7 +55,8 @@ class Base(unittest.TestCase):
         patches = [mock.patch.object(rv, "STATE_PATH", self.state), mock.patch.object(rv, "DRY", False),
                    mock.patch.object(rv, "WRITE_GAP", 0), mock.patch.object(rv.time, "sleep"),
                    mock.patch.object(rv.proposal_check, "known_catalogue", return_value=(set(), None)),
-                   mock.patch.object(rv, "maintainer_reviewed", return_value={})]
+                   mock.patch.object(rv, "maintainer_reviewed", return_value={}),
+                   mock.patch.object(rv.pv, "search_deadline", 0.0)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -596,6 +597,95 @@ class ObjectionsKeepTheLightRule(GroupedCommits):
         self.assertIn(("objfan", True), self.asked)
         self.assertTrue(any("1 of 2 confirmations" in b and "@objfan (pull requests merged here on 1 of" in b
                             for b in gh.bodies), gh.bodies)
+
+
+class FailedLookups(Base):
+    """3 Dec (#187084): the searches behind qualifies() hit GitHub's secondary rate limit, and one pass rewrote the
+    tallies of 159 reports to "Confirmations: 0/2" with every confirmer "not counted (lookup failed ...)". A report with
+    a voter who could not be checked keeps its last tally, is not decided, and is read again next pass."""
+
+    LIMITED = "lookup failed (GET search/issues?q=...: gh: You have exceeded a secondary rate limit. (HTTP 403))"
+
+    class Tallied(GitHub):
+        """Each report already shows the bot's last good tally; logins starting with "obj" post /object. Every comment
+        body written is kept."""
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.bodies = []
+
+        def __call__(self, path, method="GET", fields=None, paginate=False):
+            m = re.match(rf"repos/{rv.REPO}/issues/(\d+)/comments\?", path)
+            if m and method == "GET":
+                self.calls.append((method, path))
+                last = {"id": 99, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                        "body": f"{rv.MARK}\n- Confirmations: 2/2 (@alice, @bob)"}
+                return [last] + [{"id": k, "user": {"login": u, "type": "User"},
+                                  "body": "/object the source says otherwise" if u.startswith("obj") else "/confirm checked"}
+                                 for k, u in enumerate(self.votes.get(int(m.group(1)), []))]
+            if fields and "body" in fields:
+                self.bodies.append(fields["body"])
+            return super().__call__(path, method, fields, paginate)
+
+    def setUp(self):
+        super().setUp()
+        self.limited = set()
+
+        def qualifies(login, strict=True):
+            return (False, self.LIMITED) if login in self.limited else (True, "contributor")
+        for p in [mock.patch.object(rv.pv, "qualifies", side_effect=qualifies),
+                  mock.patch.object(rv.proposal_check, "known_catalogue",
+                                    return_value=({f"p-{n}" for n in range(1, 100)}, None))]:
+            p.start()
+            self.addCleanup(p.stop)
+        self.report = report(11, created=NOW - dt.timedelta(hours=30), comments=4)
+
+    def tallies(self, gh):
+        return [b for b in gh.bodies if rv.MARK in b]
+
+    def test_failed_lookups_keep_the_last_tally(self):
+        self.limited = {"alice", "bob"}
+        gh = self.Tallied([self.report], {11: ["alice", "bob"]})
+        with mock.patch.object(rv, "api", gh):
+            rv.main()
+        self.assertEqual(self.tallies(gh), [], "no 0/2 over the last good tally")
+        self.assertEqual((gh.commits, gh.closed()), ([], []))
+        self.assertNotIn("11", self.saved(), "read again next pass")
+
+    def test_objection_whose_lookup_failed_still_holds_the_report(self):
+        self.limited = {"objector"}
+        gh = self.Tallied([self.report], {11: ["alice", "bob", "objector"]})
+        with mock.patch.object(rv, "api", gh):
+            rv.main()
+        self.assertEqual(gh.commits, [], "not recorded while an objection could not be checked")
+        self.assertEqual(gh.closed(), [])
+        self.assertEqual(self.tallies(gh), [])
+
+    def test_next_pass_counts_the_confirmations_once_the_lookup_works(self):
+        self.limited = {"alice", "bob"}
+        gh = self.Tallied([self.report], {11: ["alice", "bob"]})
+        with mock.patch.object(rv, "api", gh):
+            rv.main()
+            self.limited = set()
+            rv.main()
+        self.assertEqual(len(gh.commits), 1)
+        self.assertIn("p-11", gh.files[rv.CR_PATH]["flagged"])
+        self.assertEqual(gh.closed(), [f"repos/{rv.REPO}/issues/11"])
+        self.assertTrue(any("**Recorded:**" in b and "Confirmations: 2/2" in b for b in self.tallies(gh)), gh.bodies)
+
+    def test_time_bound_pass_gives_voter_searches_its_deadline(self):
+        """A retry wait for a rate-limited voter search must not run past the time the pass keeps for its commit."""
+        seen = []
+        self.addCleanup(rv.PENDING.clear)
+
+        def waits(it):  # each report's finding waits for the end-of-pass commit
+            seen.append(rv.pv.search_deadline)
+            rv.PENDING.append({"num": it["number"]})
+            return "pending"
+        with mock.patch.object(rv, "MAX_SECONDS", 1200), mock.patch.object(rv.time, "monotonic", return_value=500.0), \
+                mock.patch.object(rv, "flush", return_value=([], [])):
+            self.run_main([], [issue(1), issue(2)], waits)
+        self.assertEqual(seen, [500.0 + 1200, 500.0 + 1200 - (60 + 4)], "the commit's reserve is kept")
 
 
 class CommitRaces(GroupedCommits):

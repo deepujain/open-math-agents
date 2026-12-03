@@ -12,7 +12,8 @@ A pull request titled "Problem proposal: ..." that adds exactly one file content
     objection blocks until it is withdrawn or answered);
   - the pull request has been open at least MIN_OPEN_HOURS (time for objections);
   - it is not a draft and has no "proposal-hold" label (the maintainer's veto).
-Each run updates one status comment on the pull request with the tally.
+Each run updates one status comment on the pull request with the tally. When a reviewer's eligibility cannot be looked
+up (for example GitHub's search rate limit), the pull request is left as it was until a run can check every reviewer.
 
 Physics proposals ("Physics proposal: ..." adding exactly one file content/physics/problems/<id>.json, checked with
 tools/physics_check.py) go through the same vote, only when PHYSICS_PROPOSALS=1 (off by default, like the site's physics
@@ -93,9 +94,15 @@ def ts(s):
     return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
-_qual = {}  # (login, strict) -> (ok, reason)
+_qual = {}  # (login, strict) -> (ok, reason), definite answers only
 _hist = {}  # login -> merge_history(login)
+_users = {}  # login -> users/<login>
+_perms = {}  # login -> its permission here
 _trusted = None
+SEARCH_WAIT = 20   # s before a failed voter search is tried once more
+SEARCH_PAUSE = 60  # s without voter searches after a voter search failed for good
+_search_paused_until = 0.0  # time.monotonic()
+search_deadline = 0.0  # time.monotonic() after which a failed search does not wait (0: none; set by review_vote.py)
 
 
 def trusted():
@@ -112,6 +119,25 @@ def trusted():
     return _trusted
 
 
+def voter_search(path):
+    """A search/issues read for qualifies(). The search API allows about 30 requests a minute and answers "secondary
+    rate limit" past that (GitHub asks for a wait of about a minute). A failed search waits SEARCH_WAIT s and is tried
+    once more (not when that wait would pass search_deadline); when it fails again, voter searches pause for
+    SEARCH_PAUSE s, and a search in that time fails at once instead of adding to the limit. A pass reads thousands of
+    reports inside a time limit, so a longer wait per voter would eat its budget."""
+    global _search_paused_until
+    if time.monotonic() < _search_paused_until:
+        raise RuntimeError(f"GET {path}: voter searches paused after a rate limit")
+    for attempt in (1, 2):
+        try:
+            return api(path)
+        except RuntimeError:
+            if attempt == 2 or (search_deadline and time.monotonic() + SEARCH_WAIT > search_deadline):
+                _search_paused_until = time.monotonic() + SEARCH_PAUSE
+                raise
+            time.sleep(SEARCH_WAIT)
+
+
 def merge_history(login):
     """(days, first): the distinct UTC days on which a pull request of `login` was merged here, and the first merge
     time (None when there is none). One search page of the 100 oldest is enough for nearly everyone; the 100 newest are
@@ -121,7 +147,7 @@ def merge_history(login):
     q = urllib.parse.quote(f"repo:{REPO} is:pr is:merged author:{login}")
     days, first = set(), None
     for order in ("asc", "desc"):
-        r = api(f"search/issues?q={q}&per_page=100&sort=created&order={order}") or {}
+        r = voter_search(f"search/issues?q={q}&per_page=100&sort=created&order={order}") or {}
         items = r.get("items") or []
         for it in items:
             m = (it.get("pull_request") or {}).get("merged_at") or it.get("closed_at")
@@ -140,18 +166,22 @@ def has_merged(login):
     if login in _hist:
         return _hist[login][1] is not None
     q = urllib.parse.quote(f"repo:{REPO} is:pr is:merged author:{login}")
-    return api(f"search/issues?q={q}&per_page=1")["total_count"] > 0
+    return voter_search(f"search/issues?q={q}&per_page=1")["total_count"] > 0
 
 
 def qualifies(login, strict=True):
-    """(ok, reason) for a voter; cached per run. strict: the rule for an approval or a confirmation; strict=False: the
-    lighter rule for an objection (one merged pull request is enough). The rules are in the module docstring."""
+    """(ok, reason) for a voter. strict: the rule for an approval or a confirmation; strict=False: the lighter rule for
+    an objection (one merged pull request is enough). The rules are in the module docstring. A definite answer is
+    cached per run; a failed lookup ("lookup failed (...)") is not, so the voter's next vote tries it again. An account
+    or permission read that worked is kept per run, so that retry repeats only the reads that failed."""
     key = (login, strict)
     if key in _qual:
         return _qual[key]
     res = (False, "unknown")
     try:
-        u = api(f"users/{login}")
+        if login not in _users:
+            _users[login] = api(f"users/{login}")
+        u = _users[login]
         if u.get("type") != "User":
             res = (False, "not a user account")
         elif login.lower() in trusted():
@@ -159,11 +189,12 @@ def qualifies(login, strict=True):
         elif (NOW - ts(u["created_at"])).days < MIN_ACCOUNT_DAYS:
             res = (False, f"account younger than {MIN_ACCOUNT_DAYS} days")
         else:
-            perm = None
-            try:
-                perm = api(f"repos/{REPO}/collaborators/{login}/permission").get("permission")
-            except RuntimeError:
-                pass
+            if login not in _perms:
+                try:
+                    _perms[login] = api(f"repos/{REPO}/collaborators/{login}/permission").get("permission")
+                except RuntimeError:
+                    pass
+            perm = _perms.get(login)
             if perm in ("admin", "maintain", "write"):
                 res = (True, "maintainer")
             elif not strict:
@@ -180,7 +211,7 @@ def qualifies(login, strict=True):
                 else:
                     res = (True, "contributor")
     except RuntimeError as e:
-        res = (False, f"lookup failed ({e})")
+        return (False, f"lookup failed ({e})")
     _qual[key] = res
     return res
 
@@ -281,12 +312,16 @@ def process(num, kind="proposal"):
     for r in reviews:
         if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and r.get("user"):
             latest[r["user"]["login"]] = r
-    approvals, objections, ignored = [], [], []
+    approvals, objections, ignored, unchecked = [], [], [], []
     for login, r in sorted(latest.items()):
         if login.lower() == author.lower():
             continue
         # an objection needs only the lighter rule: a stricter rule must not let a contested item through
         ok, why = qualifies(login, strict=r["state"] != "CHANGES_REQUESTED")
+        if not ok and why.startswith("lookup failed"):
+            if r["state"] == "CHANGES_REQUESTED" or (r["state"] == "APPROVED" and r.get("commit_id") == head):
+                unchecked.append(f"@{login} ({why})")
+            continue
         if not ok:
             ignored.append(f"@{login} ({why})")
             continue
@@ -297,6 +332,11 @@ def process(num, kind="proposal"):
                 approvals.append(f"@{login}")
             else:
                 ignored.append(f"@{login} (approved an earlier version; approve the current one again)")
+    if unchecked:
+        # a review that could not be checked (an objection among them must still block): the tally stays as it is
+        # and nothing is merged until a run can check every reviewer
+        print(f"#{num}: reviewer lookup failed, tally kept, read again next run: {'; '.join(unchecked)[:300]}")
+        return
 
     hours = (NOW - ts(pr["created_at"])).total_seconds() / 3600
     if len(approvals) < APPROVALS:

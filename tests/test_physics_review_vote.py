@@ -32,13 +32,15 @@ def issue(b, created="2020-01-01T00:00:00Z", labels=()):
     return {"number": 9, "user": {"login": "reporter"}, "labels": [{"name": l} for l in labels], "body": b, "created_at": created}
 
 
-def world(comments, existing=None):
+def world(comments, existing=None, unreachable=()):
     content = base64.b64encode(json.dumps(existing or {"reviews": []}).encode()).decode()
 
     def api(path, method="GET", fields=None, paginate=False):
         if "/issues/9/comments" in path:
             return comments
         if path.startswith("users/"):
+            if path[len("users/"):] in unreachable:
+                raise RuntimeError(f"GET {path}: gh: HTTP 502")
             return {"type": "User", "created_at": "2015-01-01T00:00:00Z"}
         if "/collaborators/" in path:
             return {"permission": "read"}
@@ -55,9 +57,10 @@ def c(login, text):
     return {"user": {"login": login, "type": "User"}, "body": text}
 
 
-def run(iss, comments, existing=None):
-    pv.api = world(comments, existing)
-    pv._qual.clear()
+def run(iss, comments, existing=None, unreachable=()):
+    pv.api = world(comments, existing, unreachable)
+    for cache in (pv._qual, pv._users, pv._perms):
+        cache.clear()
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         prv.process(iss, {PID})
@@ -73,6 +76,12 @@ o = run(issue(body()), [c("a", "/confirm")])
 ok("1 of 2 confirmations" in o, "one confirmation is not enough")
 o = run(issue(body()), two + [c("d", "/object the paper is about another model")])
 ok("objection by @d" in o, "an objection blocks")
+o = run(issue(body()), two + [c("d", "/object the paper is about another model")], unreachable=("d",))
+ok("would record" not in o and "--- #9 ---" not in o and "voter lookup failed" in o,
+   "an objection whose voter lookup failed holds the report and leaves its tally as it was")
+o = run(issue(body()), two, unreachable=("a",))
+ok("would record" not in o and "--- #9 ---" not in o and "voter lookup failed" in o,
+   "a confirmation whose voter lookup failed holds the report too: no tally shows it as not counted")
 o = run(issue(body()), [c("a", "/confirm"), c("reporter", "/confirm")])
 ok("1 of 2 confirmations" in o, "the reporter's own confirmation is not counted")
 o = run(issue(body(), labels=["review-hold"]), two)

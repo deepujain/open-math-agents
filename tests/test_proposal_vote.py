@@ -98,15 +98,27 @@ class FakeVoter:
     """users/<login>, the collaborator permission and the merged-pull-request search for one voter. `merges` are the
     merged_at times of their pull requests, oldest created first."""
 
-    def __init__(self, age_days=400, perm="read", merges=(), user_type="User"):
+    def __init__(self, age_days=400, perm="read", merges=(), user_type="User", failing=0, down=()):
         self.age, self.perm, self.merges, self.type, self.searches = age_days, perm, list(merges), user_type, []
+        self.failing = failing  # the next searches that answer GitHub's secondary rate limit
+        self.down = list(down)  # reads ("users", "permission") whose next answer is an HTTP 502
+        self.calls = 0
 
     def __call__(self, path, method="GET", fields=None, paginate=False):
+        self.calls += 1
+        kind = "users" if path.startswith("users/") else "permission" if "/collaborators/" in path else "search"
+        if kind in self.down:
+            self.down.remove(kind)
+            raise RuntimeError(f"GET {path}: gh: HTTP 502")
         if path.startswith("users/"):
             return {"type": self.type, "created_at": day(self.age)}
         if "/collaborators/" in path:
             return {"permission": self.perm}
         assert path.startswith("search/issues?"), path
+        if self.failing:
+            self.failing -= 1
+            self.searches.append("failed")
+            raise RuntimeError(f"GET {path}: gh: You have exceeded a secondary rate limit. (HTTP 403)")
         qs = urllib.parse.parse_qs(path.split("?", 1)[1])
         assert "is:merged" in qs["q"][0], path
         if qs["per_page"] == ["1"]:  # the light check for an objection: only the count
@@ -119,6 +131,12 @@ class FakeVoter:
         return {"total_count": len(self.merges), "items": rows}
 
 
+def forget():
+    """Empty qualifies()'s per-run caches."""
+    for cache in (pv._qual, pv._hist, pv._users, pv._perms):
+        cache.clear()
+
+
 class Qualifies(unittest.TestCase):
     """1 Dec: one merged pull request (minutes with automated merges) made an account a voter, so one person could farm
     many voters. A contributor now needs merges on MIN_MERGED_DAYS different days, the first MIN_FIRST_MERGE_DAYS back."""
@@ -127,19 +145,18 @@ class Qualifies(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.trusted = os.path.join(self.tmp.name, "trusted-reviewers")
+        self.sleeps = []
         for p in (mock.patch.object(pv, "TRUSTED_PATH", self.trusted), mock.patch.object(pv, "_trusted", None),
                   mock.patch.object(pv, "MIN_ACCOUNT_DAYS", 60), mock.patch.object(pv, "MIN_MERGED_DAYS", 3),
-                  mock.patch.object(pv, "MIN_FIRST_MERGE_DAYS", 30)):
+                  mock.patch.object(pv, "MIN_FIRST_MERGE_DAYS", 30), mock.patch.object(pv.time, "sleep", self.sleeps.append),
+                  mock.patch.object(pv, "_search_paused_until", 0.0), mock.patch.object(pv, "search_deadline", 0.0)):
             p.start()
             self.addCleanup(p.stop)
-        pv._qual.clear()
-        pv._hist.clear()
-        self.addCleanup(pv._qual.clear)
-        self.addCleanup(pv._hist.clear)
+        forget()
+        self.addCleanup(forget)
 
     def check(self, voter, login="someone"):
-        pv._qual.clear()
-        pv._hist.clear()
+        forget()
         with mock.patch.object(pv, "api", voter):
             return pv.qualifies(login)
 
@@ -205,6 +222,81 @@ class Qualifies(unittest.TestCase):
         ok, why = self.check(broken)
         self.assertFalse(ok)
         self.assertIn("lookup failed", why)
+
+    def test_rate_limited_search_waits_and_tries_again(self):
+        """3 Dec (#187084): the search API answered "secondary rate limit" and every confirmer showed as lookup failed."""
+        v = FakeVoter(merges=[day(90), day(40), day(10)], failing=1)
+        self.assertEqual(self.check(v), (True, "contributor"))
+        self.assertEqual(v.searches, ["failed", "asc"])
+        self.assertEqual(self.sleeps, [pv.SEARCH_WAIT])
+
+    def test_failed_lookup_is_not_cached(self):
+        """One failed lookup made the voter "lookup failed" for every later report of the pass, after the limit cleared."""
+        v = FakeVoter(merges=[day(90), day(40), day(10)], failing=2)
+        clock = [1000.0]
+        with mock.patch.object(pv, "api", v), mock.patch.object(pv.time, "monotonic", lambda: clock[0]):
+            ok, why = pv.qualifies("someone")
+            self.assertFalse(ok)
+            self.assertIn("lookup failed", why)
+            self.assertIn("secondary rate limit", why)
+            clock[0] += pv.SEARCH_PAUSE
+            self.assertEqual(pv.qualifies("someone"), (True, "contributor"))
+            self.assertEqual(pv.qualifies("someone"), (True, "contributor"))
+        self.assertEqual(v.searches, ["failed", "failed", "asc"], "a definite answer is still cached")
+
+    def test_searches_pause_while_the_limit_holds(self):
+        """A search during the pause fails at once instead of adding to the limit; after the pause, lookups search
+        again. The account reads are not repeated: asking again about a voter already read makes no API call."""
+        v = FakeVoter(merges=[day(90), day(40), day(10)], failing=99)
+        clock = [1000.0]
+        with mock.patch.object(pv, "api", v), mock.patch.object(pv.time, "monotonic", lambda: clock[0]):
+            self.assertFalse(pv.qualifies("a")[0])
+            self.assertEqual(v.searches, ["failed", "failed"])
+            for login, strict in (("b", True), ("c", False)):
+                ok, why = pv.qualifies(login, strict=strict)
+                self.assertFalse(ok)
+                self.assertIn("lookup failed", why)
+            self.assertEqual(v.searches, ["failed", "failed"], "no search during the pause")
+            calls = v.calls
+            self.assertFalse(pv.qualifies("a")[0])
+            self.assertEqual(v.calls, calls, "no API call for a voter already read")
+            clock[0] += pv.SEARCH_PAUSE
+            self.assertFalse(pv.qualifies("b")[0])
+        self.assertEqual(v.searches, ["failed"] * 4)
+        self.assertEqual(self.sleeps, [pv.SEARCH_WAIT] * 2)
+
+    def test_maintainers_and_trusted_reviewers_count_during_the_pause(self):
+        """They need no search, so a search rate limit does not hold the items they voted on."""
+        with open(self.trusted, "w", encoding="utf-8") as f:
+            f.write("prof-example\n")
+        with mock.patch.object(pv, "_search_paused_until", float("inf")):
+            self.assertEqual(self.check(FakeVoter(perm="write"), "boss"), (True, "maintainer"))
+            self.assertEqual(self.check(FakeVoter(age_days=5), "prof-example"), (True, "trusted reviewer"))
+            v = FakeVoter(merges=[day(90), day(40), day(10)])
+            self.assertIn("lookup failed", self.check(v)[1])
+        self.assertEqual(v.searches, [])
+
+    def test_failed_account_and_permission_reads_are_read_again(self):
+        """Only a read that worked is kept for the run; a failed one is tried again on the voter's next lookup."""
+        v = FakeVoter(merges=[day(90), day(40), day(10)], down=["users"])
+        with mock.patch.object(pv, "api", v):
+            self.assertIn("lookup failed", pv.qualifies("someone")[1])
+            self.assertEqual(pv.qualifies("someone"), (True, "contributor"))
+        forget()
+        v = FakeVoter(perm="write", down=["permission"])
+        with mock.patch.object(pv, "api", v):
+            pv.qualifies("boss", strict=False)  # the permission read fails
+            self.assertEqual(pv.qualifies("boss"), (True, "maintainer"))
+
+    def test_no_wait_past_the_deadline(self):
+        """A pass near its time limit (search_deadline, set by tools/review_vote.py) does not wait for a retry."""
+        v = FakeVoter(merges=[day(90), day(40), day(10)], failing=1)
+        with mock.patch.object(pv, "search_deadline", pv.time.monotonic() + pv.SEARCH_WAIT - 1):
+            ok, why = self.check(v)
+        self.assertFalse(ok)
+        self.assertIn("secondary rate limit", why)
+        self.assertEqual((v.searches, self.sleeps), (["failed"], []))
+        self.assertGreater(pv._search_paused_until, 0, "the next lookups pause instead")
 
     def test_rule_text_names_every_way_to_vote(self):
         t = pv.rule_text()
