@@ -226,6 +226,28 @@ class CheckTest(unittest.TestCase):
             self.assertTrue(data["reason"].startswith("lint:"), data)
             self.assertFalse((scratch / "private").exists())
 
+    def test_lint_rejection_keeps_every_error(self):
+        # One lint error per attribute: the report and the reason each pass 1 MB, far more than one argument may hold.
+        attributes = 30000
+        submission = self.root / self.proof
+        original = submission.read_text(encoding="utf-8")
+        self.addCleanup(submission.write_text, original, encoding="utf-8")
+        submission.write_text(original + "@[x]\n" * attributes, encoding="utf-8")
+        for mode in ([], ["--batch-lint-only"]):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "verdict.json"
+                result = subprocess.run(
+                    ["bash", "tools/check.sh", self.proof, str(output), *mode],
+                    cwd=self.root, env=dict(os.environ, OMA_FC=str(Path(tmp) / "private")),
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr[-2000:])
+                data = json.loads(output.read_text(encoding="utf-8"))
+                self.assertEqual(data["verdict"], "rejected")
+                self.assertEqual(sum(e.startswith("attribute @[x] ") for e in data["errors"]), attributes)
+                self.assertEqual(data["reason"], "lint: " + "; ".join(data["errors"]))
+                self.assertEqual(data["log"], "")
+
     def test_batch_project_copies_trusted_build_and_writes_privately(self):
         for shared in (False, True) if sys.platform == "linux" else (False,):
             with self.subTest(shared=shared), tempfile.TemporaryDirectory() as tmp:
